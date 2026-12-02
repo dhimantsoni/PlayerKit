@@ -14,7 +14,15 @@ import YTMusicKit
 public struct QueueEntry: Identifiable, Hashable, Sendable {
     public let id: UUID
     public let track: Track
-    public init(_ track: Track) { id = UUID(); self.track = track }
+    /// Picked by autoplay (radio suggestions) rather than by the listener. Autoplay
+    /// entries always come after the listener's own upcoming songs.
+    public let isAutoplay: Bool
+
+    public init(_ track: Track, autoplay: Bool = false) {
+        id = UUID()
+        self.track = track
+        isAutoplay = autoplay
+    }
 }
 
 public enum RepeatMode: String, CaseIterable, Sendable { case off, all, one }
@@ -52,11 +60,29 @@ public final class PlayerEngine {
         }
     }
     public var volume: Float = 1 { didSet { player.volume = volume } }
+    /// When on, similar songs keep playing after the listener's queue runs out. When off,
+    /// playback stops at the end of their queue (the suggestions stay, unplayed).
+    public var autoplay = true {
+        didSet {
+            refreshPreloadedNext()
+            prefetchAhead()
+        }
+    }
+    /// Where the queue came from, for display ("Blinding Lights radio", a playlist name…).
+    public private(set) var source: String?
 
     public var currentEntry: QueueEntry? { currentIndex.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
     public var currentTrack: Track? { currentEntry?.track }
     public var isPlaying: Bool { state == .playing }
     public var hasNext: Bool { nextIndex != nil }
+    /// The listener's own songs after the current one, in play order.
+    public var upNext: [QueueEntry] { upcoming.filter { !$0.isAutoplay } }
+    /// Autoplay's suggestions after the listener's songs.
+    public var autoplayUpNext: [QueueEntry] { upcoming.filter(\.isAutoplay) }
+    private var upcoming: ArraySlice<QueueEntry> {
+        guard let c = currentIndex, c + 1 < queue.count else { return [] }
+        return queue[(c + 1)...]
+    }
 
     /// Called on every track change; the app uses it for scrobbling/history later.
     @ObservationIgnored public var onTrackChange: ((Track?) -> Void)?
@@ -71,6 +97,8 @@ public final class PlayerEngine {
     @ObservationIgnored public var prefetchDepth = 2
 
     @ObservationIgnored private var radioContinuation: String?
+    /// The song autoplay last started a radio from, so a failed fetch isn't retried in a loop.
+    @ObservationIgnored private var autoplaySeed: String?
     @ObservationIgnored private var loadingMore = false
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var nextTask: Task<Void, Never>?
@@ -92,11 +120,13 @@ public final class PlayerEngine {
     // MARK: - Starting playback
 
     /// Replaces the queue and starts at `index`. Pass a radio `continuation` to let
-    /// the queue grow automatically.
-    public func play(_ tracks: [Track], startAt index: Int = 0, continuation: String? = nil) {
+    /// the queue grow automatically, and a `source` to say where the songs came from.
+    public func play(_ tracks: [Track], startAt index: Int = 0, continuation: String? = nil, source: String? = nil) {
         guard tracks.indices.contains(index) else { return }
-        queue = tracks.map(QueueEntry.init)
+        queue = tracks.map { QueueEntry($0) }
         radioContinuation = continuation
+        autoplaySeed = nil
+        self.source = source
         isShuffled = false
         unshuffledQueue = nil
         retried = []
@@ -111,11 +141,12 @@ public final class PlayerEngine {
     public func playRadio(for track: Track) async throws {
         guard let ytmusic else { play([track]); return }
         // Start the tapped track immediately; fill in the radio behind it.
-        play([track])
+        play([track], source: "\(track.title) radio")
+        autoplaySeed = track.videoId
         let wq = try await ytmusic.watchQueue(videoId: track.videoId, radio: true)
         guard currentEntry?.track.videoId == track.videoId, queue.count == 1 else { return }
         let rest = wq.tracks.drop { $0.videoId == track.videoId }
-        queue += rest.map(QueueEntry.init)
+        appendAutoplay(Array(rest))
         radioContinuation = wq.continuation
         refreshPreloadedNext()
         prefetchAhead()
@@ -192,8 +223,9 @@ public final class PlayerEngine {
         let current = currentEntry
         if on {
             unshuffledQueue = queue
-            let rest = queue.filter { $0.id != current?.id }.shuffled()
-            queue = (current.map { [$0] } ?? []) + rest
+            // The listener's songs are shuffled; autoplay's stay after them, in order.
+            let others = queue.filter { $0.id != current?.id }
+            queue = (current.map { [$0] } ?? []) + others.filter { !$0.isAutoplay }.shuffled() + others.filter(\.isAutoplay)
             currentIndex = current == nil ? nil : 0
         } else if let original = unshuffledQueue {
             let originalIds = Set(original.map(\.id))
@@ -211,13 +243,16 @@ public final class PlayerEngine {
 
     public func playNext(_ tracks: [Track]) {
         let at = (currentIndex ?? -1) + 1
-        queue.insert(contentsOf: tracks.map(QueueEntry.init), at: min(at, queue.count))
+        queue.insert(contentsOf: tracks.map { QueueEntry($0) }, at: min(at, queue.count))
         refreshPreloadedNext()
         prefetchAhead()
     }
 
+    /// Adds after the listener's other songs, ahead of autoplay's suggestions.
     public func addToQueue(_ tracks: [Track]) {
-        queue += tracks.map(QueueEntry.init)
+        let after = (currentIndex ?? -1) + 1
+        let at = queue.indices.first { $0 >= after && queue[$0].isAutoplay } ?? queue.count
+        queue.insert(contentsOf: tracks.map { QueueEntry($0) }, at: at)
         refreshPreloadedNext()
         prefetchAhead()
     }
@@ -227,6 +262,14 @@ public final class PlayerEngine {
         queue.remove(at: i)
         if let c = currentIndex, i < c { currentIndex = c - 1 }
         refreshPreloadedNext()
+    }
+
+    /// Removes the listener's upcoming songs (autoplay's suggestions stay).
+    public func clearUpNext() {
+        guard let c = currentIndex else { return }
+        queue = Array(queue[...c]) + queue[(c + 1)...].filter(\.isAutoplay)
+        refreshPreloadedNext()
+        prefetchAhead()
     }
 
     public func move(fromOffsets source: IndexSet, toOffset destination: Int) {
@@ -243,7 +286,7 @@ public final class PlayerEngine {
 
     private var nextIndex: Int? {
         guard let c = currentIndex else { return nil }
-        if c + 1 < queue.count { return c + 1 }
+        if c + 1 < queue.count, autoplay || !queue[c + 1].isAutoplay { return c + 1 }
         return repeatMode == .all && !queue.isEmpty ? 0 : nil
     }
 
@@ -311,18 +354,44 @@ public final class PlayerEngine {
     }
 
     private func loadMoreRadioIfNeeded() {
-        guard let token = radioContinuation, let ytmusic, !loadingMore,
-              let c = currentIndex, queue.count - c <= 5 else { return }
+        guard autoplay, let ytmusic, !loadingMore, let c = currentIndex, queue.count - c <= 5 else { return }
+        guard let token = radioContinuation else {
+            startAutoplayRadio(ytmusic)
+            return
+        }
         loadingMore = true
         Task { [weak self] in
             let page = try? await ytmusic.watchQueueMore(continuation: token)
             guard let self else { return }
             loadingMore = false
             guard let page, radioContinuation == token else { return }
-            let known = Set(queue.map(\.track.videoId))
-            queue += page.items.filter { !known.contains($0.videoId) }.map(QueueEntry.init)
+            appendAutoplay(page.items)
             radioContinuation = page.continuation
             refreshPreloadedNext()
+        }
+    }
+
+    /// Adds autoplay suggestions at the end, skipping songs already in the queue.
+    func appendAutoplay(_ tracks: [Track]) {
+        let known = Set(queue.map(\.track.videoId))
+        queue += tracks.filter { !known.contains($0.videoId) }.map { QueueEntry($0, autoplay: true) }
+    }
+
+    /// The listener's queue has no radio behind it (a playlist, an album): start one from
+    /// its last song, as YouTube Music's autoplay does.
+    private func startAutoplayRadio(_ ytmusic: YTMusic) {
+        guard let last = queue.last?.track, autoplaySeed != last.videoId else { return }
+        autoplaySeed = last.videoId
+        loadingMore = true
+        Task { [weak self] in
+            let wq = try? await ytmusic.watchQueue(videoId: last.videoId, radio: true)
+            guard let self else { return }
+            loadingMore = false
+            guard let wq, autoplay, queue.last?.track.videoId == last.videoId else { return }
+            appendAutoplay(wq.tracks)
+            radioContinuation = wq.continuation
+            refreshPreloadedNext()
+            prefetchAhead()
         }
     }
 

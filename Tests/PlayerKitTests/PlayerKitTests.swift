@@ -83,3 +83,51 @@ struct PendingResolver: StreamResolver {
         #expect(engine.queue.map(\.track.videoId) == ["v0", "v1", "v2"])
     }
 }
+
+@MainActor @Suite struct AutoplayTests {
+    let make = ShuffleTests()
+
+    func engine() -> PlayerEngine {
+        PlayerEngine(streams: StreamCache(resolver: PendingResolver()), integrateWithSystem: false)
+    }
+
+    @Test func listenersSongsComeBeforeAutoplay() {
+        let e = engine()
+        e.play(make.tracks(2), source: "Mix")
+        e.appendAutoplay([make.track("a1"), make.track("a2"), make.track("v1")])  // v1 already queued
+        e.addToQueue([make.track("mine")])
+        #expect(e.source == "Mix")
+        #expect(e.upNext.map(\.track.videoId) == ["v1", "mine"])
+        #expect(e.autoplayUpNext.map(\.track.videoId) == ["a1", "a2"])
+    }
+
+    @Test func autoplayOffStopsAtTheListenersLastSong() {
+        let e = engine()
+        e.play(make.tracks(1))
+        e.appendAutoplay([make.track("a1")])
+        #expect(e.hasNext)
+        e.autoplay = false
+        #expect(!e.hasNext)
+        e.addToQueue([make.track("mine")])
+        #expect(e.hasNext)
+    }
+
+    @Test func clearKeepsAutoplay() {
+        let e = engine()
+        e.play(make.tracks(3))
+        e.appendAutoplay([make.track("a1")])
+        e.clearUpNext()
+        #expect(e.upNext.isEmpty)
+        #expect(e.autoplayUpNext.map(\.track.videoId) == ["a1"])
+        #expect(e.currentTrack?.videoId == "v0")
+    }
+
+    @Test func shuffleLeavesAutoplayAfterTheListenersSongs() {
+        let e = engine()
+        e.play(make.tracks(6))
+        e.appendAutoplay([make.track("a1"), make.track("a2")])
+        e.setShuffle(true)
+        #expect(e.queue.suffix(2).map(\.track.videoId) == ["a1", "a2"])
+        #expect(e.upNext.count == 5)
+    }
+}
