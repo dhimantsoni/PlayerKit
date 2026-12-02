@@ -38,3 +38,48 @@ import YTMusicKit
         #expect(t.resized(to: 544).absoluteString == "https://lh3.googleusercontent.com/abc=w544-h544-l90-rj")
     }
 }
+
+/// Never resolves, so the engine stays in `.loading` and tests only touch the queue.
+struct PendingResolver: StreamResolver {
+    func resolve(videoId: String) async throws -> ResolvedStream {
+        try await Task.sleep(for: .seconds(3600))
+        throw CancellationError()
+    }
+}
+
+@MainActor @Suite struct ShuffleTests {
+    func tracks(_ n: Int) -> [Track] {
+        (0..<n).map { track("v\($0)") }
+    }
+
+    func track(_ id: String) -> Track {
+        let json = #"{"videoId":"\#(id)","title":"\#(id)","artists":[],"thumbnails":[],"isExplicit":false}"#
+        return try! JSONDecoder().decode(Track.self, from: Data(json.utf8))
+    }
+
+    @Test func shuffleKeepsCurrentFirstAndUnshuffleRestores() {
+        let engine = PlayerEngine(streams: StreamCache(resolver: PendingResolver()), integrateWithSystem: false)
+        let ts = tracks(20)
+        engine.play(ts, startAt: 5)
+        engine.setShuffle(true)
+        #expect(engine.isShuffled)
+        #expect(engine.currentIndex == 0)
+        #expect(engine.currentTrack?.videoId == "v5")
+        #expect(Set(engine.queue.map(\.track.videoId)) == Set(ts.map(\.videoId)))
+
+        engine.addToQueue([track("extra")])
+        engine.setShuffle(false)
+        #expect(!engine.isShuffled)
+        #expect(engine.queue.map(\.track.videoId) == ts.map(\.videoId) + ["extra"])
+        #expect(engine.currentIndex == 5)
+    }
+
+    @Test func playingNewTracksResetsShuffle() {
+        let engine = PlayerEngine(streams: StreamCache(resolver: PendingResolver()), integrateWithSystem: false)
+        engine.play(tracks(5))
+        engine.setShuffle(true)
+        engine.play(tracks(3))
+        #expect(!engine.isShuffled)
+        #expect(engine.queue.map(\.track.videoId) == ["v0", "v1", "v2"])
+    }
+}

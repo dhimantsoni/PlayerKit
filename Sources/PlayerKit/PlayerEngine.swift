@@ -42,6 +42,8 @@ public final class PlayerEngine {
     public private(set) var duration: TimeInterval?
     /// The stream now playing (format, bitrate).
     public private(set) var currentStream: ResolvedStream?
+    /// Upcoming tracks are in random order; turning it off restores the original order.
+    public private(set) var isShuffled = false
     public var repeatMode: RepeatMode = .off {
         didSet {
             // Repeat-one keeps the ended item in place so trackEnded can rewind it.
@@ -62,6 +64,9 @@ public final class PlayerEngine {
     @ObservationIgnored let streams: StreamCache
     @ObservationIgnored let ytmusic: YTMusic?
     @ObservationIgnored let player = AVQueuePlayer()
+    /// The underlying player, for AirPlay route pickers.
+    public var avPlayer: AVPlayer { player }
+    @ObservationIgnored private var unshuffledQueue: [QueueEntry]?
     /// How many tracks past the preloaded next one to resolve ahead.
     @ObservationIgnored public var prefetchDepth = 2
 
@@ -92,6 +97,8 @@ public final class PlayerEngine {
         guard tracks.indices.contains(index) else { return }
         queue = tracks.map(QueueEntry.init)
         radioContinuation = continuation
+        isShuffled = false
+        unshuffledQueue = nil
         retried = []
         start(at: index)
     }
@@ -172,6 +179,32 @@ public final class PlayerEngine {
         state = .idle
         currentTime = 0
         nowPlaying?.update()
+    }
+
+    // MARK: - Shuffle
+
+    public func toggleShuffle() { setShuffle(!isShuffled) }
+
+    /// Shuffling keeps the current track playing and randomizes everything else after
+    /// it. Unshuffling restores the original order, keeping tracks added meanwhile at the end.
+    public func setShuffle(_ on: Bool) {
+        guard on != isShuffled else { return }
+        let current = currentEntry
+        if on {
+            unshuffledQueue = queue
+            let rest = queue.filter { $0.id != current?.id }.shuffled()
+            queue = (current.map { [$0] } ?? []) + rest
+            currentIndex = current == nil ? nil : 0
+        } else if let original = unshuffledQueue {
+            let originalIds = Set(original.map(\.id))
+            let present = Set(queue.map(\.id))
+            queue = original.filter { present.contains($0.id) } + queue.filter { !originalIds.contains($0.id) }
+            currentIndex = current.flatMap { c in queue.firstIndex { $0.id == c.id } }
+            unshuffledQueue = nil
+        }
+        isShuffled = on
+        refreshPreloadedNext()
+        prefetchAhead()
     }
 
     // MARK: - Queue editing
