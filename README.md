@@ -1,6 +1,6 @@
 # PlayerKit
 
-Playback for a native macOS YouTube Music client. Depends on [YTMusicKit](../YTMusicKit);
+Playback for a native macOS YouTube Music client. Depends on [YTMusicKit](https://github.com/dhimantsoni/YTMusicKit);
 needs `yt-dlp` and `deno` (in `~/.local/bin` or Homebrew).
 
 
