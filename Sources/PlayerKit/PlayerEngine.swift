@@ -1,0 +1,409 @@
+//
+//  PlayerEngine.swift
+//  PlayerKit
+//
+//  Created by Dhimant Soni on 12/3/26.
+//
+
+import AVFoundation
+import Foundation
+import Observation
+import YTMusicKit
+
+/// One slot in the play queue. The `id` keeps duplicates of a track distinct.
+public struct QueueEntry: Identifiable, Hashable, Sendable {
+    public let id: UUID
+    public let track: Track
+    public init(_ track: Track) { id = UUID(); self.track = track }
+}
+
+public enum RepeatMode: String, CaseIterable, Sendable { case off, all, one }
+
+public enum PlaybackState: Equatable, Sendable {
+    case idle
+    /// Waiting for a stream URL or for the first audio to buffer.
+    case loading
+    case playing
+    case paused
+    case failed(String)
+}
+
+/// Plays a queue of `Track`s through `AVQueuePlayer`.
+///
+/// The current track and the next one are always loaded in the player, so track
+/// changes are gapless; the few after that are resolved ahead of time through the
+/// `StreamCache`. Radio queues keep growing from `YTMusic.watchQueueMore`.
+@MainActor @Observable
+public final class PlayerEngine {
+    public private(set) var queue: [QueueEntry] = []
+    public private(set) var currentIndex: Int?
+    public private(set) var state: PlaybackState = .idle
+    public private(set) var currentTime: TimeInterval = 0
+    public private(set) var duration: TimeInterval?
+    /// The stream now playing (format, bitrate).
+    public private(set) var currentStream: ResolvedStream?
+    public var repeatMode: RepeatMode = .off {
+        didSet {
+            // Repeat-one keeps the ended item in place so trackEnded can rewind it.
+            player.actionAtItemEnd = repeatMode == .one ? .pause : .advance
+            refreshPreloadedNext()
+        }
+    }
+    public var volume: Float = 1 { didSet { player.volume = volume } }
+
+    public var currentEntry: QueueEntry? { currentIndex.flatMap { queue.indices.contains($0) ? queue[$0] : nil } }
+    public var currentTrack: Track? { currentEntry?.track }
+    public var isPlaying: Bool { state == .playing }
+    public var hasNext: Bool { nextIndex != nil }
+
+    /// Called on every track change; the app uses it for scrobbling/history later.
+    @ObservationIgnored public var onTrackChange: ((Track?) -> Void)?
+
+    @ObservationIgnored let streams: StreamCache
+    @ObservationIgnored let ytmusic: YTMusic?
+    @ObservationIgnored let player = AVQueuePlayer()
+    /// How many tracks past the preloaded next one to resolve ahead.
+    @ObservationIgnored public var prefetchDepth = 2
+
+    @ObservationIgnored private var radioContinuation: String?
+    @ObservationIgnored private var loadingMore = false
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var nextTask: Task<Void, Never>?
+    @ObservationIgnored private var retried: Set<UUID> = []
+    @ObservationIgnored private var observations: [NSKeyValueObservation] = []
+    @ObservationIgnored private var itemStatusObservation: NSKeyValueObservation?
+    @ObservationIgnored private var timeObserver: Any?
+    @ObservationIgnored private var endObserver: NSObjectProtocol?
+    @ObservationIgnored var nowPlaying: NowPlayingBridge?
+
+    public init(streams: StreamCache, ytmusic: YTMusic? = nil, integrateWithSystem: Bool = true) {
+        self.streams = streams
+        self.ytmusic = ytmusic
+        player.actionAtItemEnd = .advance
+        observePlayer()
+        if integrateWithSystem { nowPlaying = NowPlayingBridge(engine: self) }
+    }
+
+    // MARK: - Starting playback
+
+    /// Replaces the queue and starts at `index`. Pass a radio `continuation` to let
+    /// the queue grow automatically.
+    public func play(_ tracks: [Track], startAt index: Int = 0, continuation: String? = nil) {
+        guard tracks.indices.contains(index) else { return }
+        queue = tracks.map(QueueEntry.init)
+        radioContinuation = continuation
+        retried = []
+        start(at: index)
+    }
+
+    public func play(_ watchQueue: WatchQueue) {
+        play(watchQueue.tracks, continuation: watchQueue.continuation)
+    }
+
+    /// What YouTube Music does when you tap a song: play it, followed by its radio.
+    public func playRadio(for track: Track) async throws {
+        guard let ytmusic else { play([track]); return }
+        // Start the tapped track immediately; fill in the radio behind it.
+        play([track])
+        let wq = try await ytmusic.watchQueue(videoId: track.videoId, radio: true)
+        guard currentEntry?.track.videoId == track.videoId, queue.count == 1 else { return }
+        let rest = wq.tracks.drop { $0.videoId == track.videoId }
+        queue += rest.map(QueueEntry.init)
+        radioContinuation = wq.continuation
+        refreshPreloadedNext()
+        prefetchAhead()
+    }
+
+    // MARK: - Transport
+
+    public func togglePlayPause() { isPlaying ? pause() : resume() }
+
+    public func pause() {
+        player.pause()
+        if state == .playing { state = .paused }
+        nowPlaying?.update()
+    }
+
+    public func resume() {
+        switch state {
+        case .paused:
+            player.play(); state = .playing
+        case .failed, .idle:
+            if let i = currentIndex { start(at: i) }
+        default: break
+        }
+        nowPlaying?.update()
+    }
+
+    public func next() {
+        guard let n = nextIndex else { return }
+        // Already loaded in the player? Then this is instant.
+        if let second = player.items().dropFirst().first as? TrackItem, second.entryId == queue[n].id {
+            player.advanceToNextItem()
+            player.play()
+        } else {
+            start(at: n)
+        }
+    }
+
+    /// Restarts the track if more than 3s in, otherwise goes back one.
+    public func previous() {
+        if currentTime > 3 || (currentIndex ?? 0) == 0 {
+            seek(to: 0)
+        } else if let i = currentIndex {
+            start(at: i - 1)
+        }
+    }
+
+    public func skip(to entryId: QueueEntry.ID) {
+        guard let i = queue.firstIndex(where: { $0.id == entryId }) else { return }
+        start(at: i)
+    }
+
+    public func seek(to seconds: TimeInterval) {
+        currentTime = seconds
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        nowPlaying?.update()
+    }
+
+    public func stop() {
+        loadTask?.cancel(); nextTask?.cancel()
+        player.removeAllItems()
+        state = .idle
+        currentTime = 0
+        nowPlaying?.update()
+    }
+
+    // MARK: - Queue editing
+
+    public func playNext(_ tracks: [Track]) {
+        let at = (currentIndex ?? -1) + 1
+        queue.insert(contentsOf: tracks.map(QueueEntry.init), at: min(at, queue.count))
+        refreshPreloadedNext()
+        prefetchAhead()
+    }
+
+    public func addToQueue(_ tracks: [Track]) {
+        queue += tracks.map(QueueEntry.init)
+        refreshPreloadedNext()
+        prefetchAhead()
+    }
+
+    public func remove(_ entryId: QueueEntry.ID) {
+        guard let i = queue.firstIndex(where: { $0.id == entryId }), i != currentIndex else { return }
+        queue.remove(at: i)
+        if let c = currentIndex, i < c { currentIndex = c - 1 }
+        refreshPreloadedNext()
+    }
+
+    public func move(fromOffsets source: IndexSet, toOffset destination: Int) {
+        let currentId = currentEntry?.id
+        let moving = source.map { queue[$0] }
+        for i in source.sorted(by: >) { queue.remove(at: i) }
+        let dest = destination - source.filter { $0 < destination }.count
+        queue.insert(contentsOf: moving, at: max(0, min(dest, queue.count)))
+        currentIndex = currentId.flatMap { id in queue.firstIndex { $0.id == id } }
+        refreshPreloadedNext()
+    }
+
+    // MARK: - Internals
+
+    private var nextIndex: Int? {
+        guard let c = currentIndex else { return nil }
+        if c + 1 < queue.count { return c + 1 }
+        return repeatMode == .all && !queue.isEmpty ? 0 : nil
+    }
+
+    /// Loads `index` as the current track from scratch.
+    private func start(at index: Int) {
+        loadTask?.cancel()
+        nextTask?.cancel()
+        player.removeAllItems()
+        currentIndex = index
+        currentTime = 0
+        let entry = queue[index]
+        duration = entry.track.duration
+        currentStream = nil
+        state = .loading
+        onTrackChange?(entry.track)
+        nowPlaying?.update()
+        prefetchAhead()
+
+        loadTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let stream = try await streams.stream(for: entry.track.videoId, forceRefresh: retried.contains(entry.id))
+                guard !Task.isCancelled, currentEntry?.id == entry.id else { return }
+                player.insert(TrackItem(entry: entry, stream: stream), after: nil)
+                currentStream = stream
+                if duration == nil { duration = stream.duration }
+                player.play()
+                state = .playing
+                nowPlaying?.update()
+                refreshPreloadedNext()
+            } catch is CancellationError {
+            } catch {
+                guard currentEntry?.id == entry.id else { return }
+                fail(entry, error)
+            }
+        }
+    }
+
+    /// Makes sure the item after the current one is the right next track.
+    private func refreshPreloadedNext() {
+        nextTask?.cancel()
+        let items = player.items()
+        guard let current = items.first as? TrackItem, current.entryId == currentEntry?.id else { return }
+        // Drop a stale preloaded item (queue was edited, repeat changed…).
+        let wanted: QueueEntry? = repeatMode == .one ? nil : nextIndex.map { queue[$0] }
+        for item in items.dropFirst() where (item as? TrackItem)?.entryId != wanted?.id {
+            player.remove(item)
+        }
+        guard let wanted, player.items().count == 1 else { return }
+        nextTask = Task { [weak self] in
+            guard let self, let stream = try? await streams.stream(for: wanted.track.videoId) else { return }
+            guard !Task.isCancelled, player.items().count == 1,
+                  (player.items().first as? TrackItem)?.entryId == currentEntry?.id,
+                  nextIndex.map({ self.queue[$0].id }) == wanted.id else { return }
+            player.insert(TrackItem(entry: wanted, stream: stream), after: player.items().last)
+        }
+    }
+
+    private func prefetchAhead() {
+        guard let c = currentIndex, !queue.isEmpty else { return }
+        let ids = (1...(1 + prefetchDepth)).map { (c + $0) }.filter { $0 < queue.count }.map { queue[$0].track.videoId }
+        let streams = streams
+        Task { await streams.prefetch(ids) }
+        loadMoreRadioIfNeeded()
+    }
+
+    private func loadMoreRadioIfNeeded() {
+        guard let token = radioContinuation, let ytmusic, !loadingMore,
+              let c = currentIndex, queue.count - c <= 5 else { return }
+        loadingMore = true
+        Task { [weak self] in
+            let page = try? await ytmusic.watchQueueMore(continuation: token)
+            guard let self else { return }
+            loadingMore = false
+            guard let page, radioContinuation == token else { return }
+            let known = Set(queue.map(\.track.videoId))
+            queue += page.items.filter { !known.contains($0.videoId) }.map(QueueEntry.init)
+            radioContinuation = page.continuation
+            refreshPreloadedNext()
+        }
+    }
+
+    private func fail(_ entry: QueueEntry, _ error: Error) {
+        // First failure: the URL may have expired or been rejected; re-resolve once.
+        if !retried.contains(entry.id), let i = queue.firstIndex(of: entry) {
+            retried.insert(entry.id)
+            let resumeAt = currentTime
+            start(at: i)
+            if resumeAt > 1 {
+                Task { [weak self] in
+                    while let self, self.state == .loading { try? await Task.sleep(for: .milliseconds(200)) }
+                    self?.seek(to: resumeAt)
+                }
+            }
+            return
+        }
+        state = .failed(String(describing: error))
+        nowPlaying?.update()
+        // Don't stall the whole queue on one bad track.
+        if hasNext {
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, case .failed = state, currentEntry?.id == entry.id else { return }
+                next()
+            }
+        }
+    }
+
+    /// AVQueuePlayer moved on by itself (end of track) — sync our index to it.
+    private func currentItemChanged() {
+        itemStatusObservation = nil
+        guard let item = player.currentItem as? TrackItem else {
+            // Ran out of loaded items: either the next stream wasn't ready yet, or the queue ended.
+            if state == .playing || state == .loading, player.items().isEmpty, currentStream != nil {
+                if let n = nextIndex { start(at: n) } else { state = .idle; nowPlaying?.update() }
+            }
+            return
+        }
+        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+            Task { @MainActor [weak self] in
+                guard let self, item.status == .failed,
+                      let entry = queue.first(where: { $0.id == item.entryId }) else { return }
+                fail(entry, item.error ?? StreamError.resolveFailed(videoId: item.videoId, message: "playback failed"))
+            }
+        }
+        guard item.entryId != currentEntry?.id, let i = queue.firstIndex(where: { $0.id == item.entryId }) else { return }
+        currentIndex = i
+        currentTime = 0
+        duration = queue[i].track.duration ?? item.stream.duration
+        currentStream = item.stream
+        if state != .paused { state = .playing }
+        onTrackChange?(queue[i].track)
+        nowPlaying?.update()
+        refreshPreloadedNext()
+        prefetchAhead()
+    }
+
+    private func trackEnded(_ item: AVPlayerItem) {
+        guard (item as? TrackItem)?.entryId == currentEntry?.id else { return }
+        if repeatMode == .one {
+            seek(to: 0)
+            player.play()
+        }
+        // Otherwise AVQueuePlayer advances (or empties); currentItemChanged handles both.
+    }
+
+    private func observePlayer() {
+        observations.append(player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.currentItemChanged() }
+        })
+        observations.append(player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch player.timeControlStatus {
+                case .waitingToPlayAtSpecifiedRate: if state == .playing { state = .loading }
+                case .playing: if state == .loading { state = .playing }
+                default: break
+                }
+            }
+        })
+        timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.currentTime = time.seconds.isFinite ? time.seconds : 0
+                // AVFoundation misreports fragmented (DASH) m4a durations, often doubling
+                // them, so the item's own duration is only a last resort.
+                if self.duration == nil, let d = self.player.currentItem?.duration.seconds, d.isFinite, d > 0 { self.duration = d }
+            }
+        }
+        endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
+            guard let item = note.object as? AVPlayerItem else { return }
+            MainActor.assumeIsolated { self?.trackEnded(item) }
+        }
+    }
+}
+
+/// An `AVPlayerItem` that knows which queue entry it plays.
+final class TrackItem: AVPlayerItem {
+    let entryId: UUID
+    let videoId: String
+    let stream: ResolvedStream
+
+    init(entry: QueueEntry, stream: ResolvedStream) {
+        entryId = entry.id
+        videoId = entry.track.videoId
+        self.stream = stream
+        let asset = AVURLAsset(url: stream.url, options: ["AVURLAssetHTTPHeaderFieldsKey": stream.httpHeaders])
+        super.init(asset: asset, automaticallyLoadedAssetKeys: ["duration", "playable"])
+        preferredForwardBufferDuration = 30
+        // AVFoundation over-reports fragmented m4a durations (often 2x) and would play
+        // silence until then; stop at YouTube's duration so the next track starts on time.
+        if let d = stream.duration ?? entry.track.duration, d > 0 {
+            forwardPlaybackEndTime = CMTime(seconds: d, preferredTimescale: 1000)
+        }
+    }
+}

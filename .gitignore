@@ -1,0 +1,11 @@
+.DS_Store
+/.build
+/.swiftpm
+/Packages
+xcuserdata/
+DerivedData/
+*.xcodeproj
+# Never commit auth material
+headers.txt
+cookies.txt
+*.cookies
