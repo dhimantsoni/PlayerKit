@@ -131,3 +131,50 @@ struct PendingResolver: StreamResolver {
         #expect(e.upNext.count == 5)
     }
 }
+
+/// Resolves at once with a URL tagged by `format`, so tests can see which resolver answered.
+struct InstantResolver: StreamResolver {
+    var format: String
+    func resolve(videoId: String) async throws -> ResolvedStream {
+        ResolvedStream(videoId: videoId, url: URL(string: "https://example.com/\(videoId).m4a")!, httpHeaders: [:],
+                       formatId: format, bitrateKbps: nil, codec: nil, duration: nil)
+    }
+}
+
+@Suite struct StreamCacheTests {
+    @Test func countsClearsAndSwapsResolver() async throws {
+        let cache = StreamCache(resolver: InstantResolver(format: "141"))
+        _ = try await cache.stream(for: "a")
+        _ = try await cache.stream(for: "b")
+        #expect(await cache.count == 2)
+
+        await cache.removeAll()
+        #expect(await cache.count == 0)
+
+        _ = try await cache.stream(for: "a")
+        await cache.setResolver(InstantResolver(format: "140")) // e.g. Normal quality
+        #expect(await cache.count == 0)
+        #expect(try await cache.stream(for: "a").formatId == "140")
+    }
+}
+
+@Suite struct CrossfadeTests {
+    func track(_ id: String, album: String?) -> Track {
+        let albumJSON = album.map { #","album":{"name":"A","id":"\#($0)"}"# } ?? ""
+        let json = #"{"videoId":"\#(id)","title":"\#(id)","artists":[],"thumbnails":[],"isExplicit":false\#(albumJSON)}"#
+        return try! JSONDecoder().decode(Track.self, from: Data(json.utf8))
+    }
+
+    @Test func keepsAlbumsGaplessOnlyWithinOneAlbum() {
+        var fade = Crossfade(isOn: true)
+        let a1 = track("1", album: "MPREb_a"), a2 = track("2", album: "MPREb_a")
+        let b1 = track("3", album: "MPREb_b"), loose = track("4", album: nil)
+        #expect(!fade.applies(from: a1, to: a2))   // same album: gapless
+        #expect(fade.applies(from: a2, to: b1))    // another album: fades
+        #expect(fade.applies(from: loose, to: loose))
+        fade.keepsAlbumsGapless = false
+        #expect(fade.applies(from: a1, to: a2))
+        fade.isOn = false
+        #expect(!fade.applies(from: a2, to: b1))
+    }
+}

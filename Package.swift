@@ -8,7 +8,7 @@ let package = Package(
         .library(name: "PlayerKit", targets: ["PlayerKit"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/dhimantsoni/YTMusicKit.git", from: "0.1.0"),
+        .package(url: "https://github.com/dhimantsoni/YTMusicKit.git", from: "0.6.0"),
     ],
     targets: [
         // Stream resolving (yt-dlp) + AVQueuePlayer playback engine.

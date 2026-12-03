@@ -27,6 +27,31 @@ public struct QueueEntry: Identifiable, Hashable, Sendable {
 
 public enum RepeatMode: String, CaseIterable, Sendable { case off, all, one }
 
+/// How songs blend into each other. Off by default.
+public struct Crossfade: Equatable, Sendable {
+    public var isOn: Bool
+    /// How long the outgoing song fades out while the next fades in.
+    public var seconds: Double
+    /// No fade between songs that follow on in the same album, so live albums and mixes stay seamless.
+    public var keepsAlbumsGapless: Bool
+    /// Next and Previous fade over 1 second instead of cutting.
+    public var onSkip: Bool
+
+    public init(isOn: Bool = false, seconds: Double = 6, keepsAlbumsGapless: Bool = true, onSkip: Bool = false) {
+        self.isOn = isOn
+        self.seconds = seconds
+        self.keepsAlbumsGapless = keepsAlbumsGapless
+        self.onSkip = onSkip
+    }
+
+    /// Whether going from one song to the next should fade (album rule included).
+    func applies(from: Track, to: Track) -> Bool {
+        guard isOn else { return false }
+        if keepsAlbumsGapless, let album = from.album?.id, album == to.album?.id { return false }
+        return true
+    }
+}
+
 public enum PlaybackState: Equatable, Sendable {
     case idle
     /// Waiting for a stream URL or for the first audio to buffer.
@@ -41,6 +66,9 @@ public enum PlaybackState: Equatable, Sendable {
 /// The current track and the next one are always loaded in the player, so track
 /// changes are gapless; the few after that are resolved ahead of time through the
 /// `StreamCache`. Radio queues keep growing from `YTMusic.watchQueueMore`.
+///
+/// With `crossfade` on, the next song starts on a fresh player while the old one fades
+/// out; the fresh player then becomes the engine's player (two players taking turns).
 @MainActor @Observable
 public final class PlayerEngine {
     public private(set) var queue: [QueueEntry] = []
@@ -59,7 +87,9 @@ public final class PlayerEngine {
             refreshPreloadedNext()
         }
     }
-    public var volume: Float = 1 { didSet { player.volume = volume } }
+    public var volume: Float = 1 { didSet { if fadingOut == nil { player.volume = volume } } }
+    /// Blending between songs; takes effect at the next song change.
+    @ObservationIgnored public var crossfade = Crossfade()
     /// When on, similar songs keep playing after the listener's queue runs out. When off,
     /// playback stops at the end of their queue (the suggestions stay, unplayed).
     public var autoplay = true {
@@ -87,12 +117,20 @@ public final class PlayerEngine {
     /// Called on every track change; the app uses it for scrobbling/history later.
     @ObservationIgnored public var onTrackChange: ((Track?) -> Void)?
 
-    @ObservationIgnored let streams: StreamCache
+    /// Resolved stream URLs; the app shows its size, clears it and swaps the resolver (quality).
+    @ObservationIgnored public let streams: StreamCache
     @ObservationIgnored let ytmusic: YTMusic?
-    @ObservationIgnored let player = AVQueuePlayer()
-    /// The underlying player, for AirPlay route pickers.
-    public var avPlayer: AVPlayer { player }
+    @ObservationIgnored private(set) var player = AVQueuePlayer()
+    /// Bumped when a crossfade hands over to a new player, so views holding `avPlayer` update.
+    private var playerGeneration = 0
+    /// The underlying player, for AirPlay route pickers. Changes after each crossfade.
+    public var avPlayer: AVPlayer { _ = playerGeneration; return player }
+    /// The player fading out during a crossfade.
+    @ObservationIgnored private var fadingOut: AVQueuePlayer?
+    @ObservationIgnored private var fadeTask: Task<Void, Never>?
     @ObservationIgnored private var unshuffledQueue: [QueueEntry]?
+    /// Radios and autoplay use the audio-only song instead of the music video when YouTube has both.
+    @ObservationIgnored public var prefersSongs = false
     /// How many tracks past the preloaded next one to resolve ahead.
     @ObservationIgnored public var prefetchDepth = 2
 
@@ -143,7 +181,7 @@ public final class PlayerEngine {
         // Start the tapped track immediately; fill in the radio behind it.
         play([track], source: "\(track.title) radio")
         autoplaySeed = track.videoId
-        let wq = try await ytmusic.watchQueue(videoId: track.videoId, radio: true)
+        let wq = try await ytmusic.watchQueue(videoId: track.videoId, radio: true, preferSongs: prefersSongs)
         guard currentEntry?.track.videoId == track.videoId, queue.count == 1 else { return }
         let rest = wq.tracks.drop { $0.videoId == track.videoId }
         appendAutoplay(Array(rest))
@@ -157,6 +195,7 @@ public final class PlayerEngine {
     public func togglePlayPause() { isPlaying ? pause() : resume() }
 
     public func pause() {
+        finishFade()
         player.pause()
         if state == .playing { state = .paused }
         nowPlaying?.update()
@@ -175,6 +214,7 @@ public final class PlayerEngine {
 
     public func next() {
         guard let n = nextIndex else { return }
+        if crossfade.isOn, crossfade.onSkip, state == .playing { crossfade(to: n, over: 1); return }
         // Already loaded in the player? Then this is instant.
         if let second = player.items().dropFirst().first as? TrackItem, second.entryId == queue[n].id {
             player.advanceToNextItem()
@@ -189,7 +229,7 @@ public final class PlayerEngine {
         if currentTime > 3 || (currentIndex ?? 0) == 0 {
             seek(to: 0)
         } else if let i = currentIndex {
-            start(at: i - 1)
+            if crossfade.isOn, crossfade.onSkip, state == .playing { crossfade(to: i - 1, over: 1) } else { start(at: i - 1) }
         }
     }
 
@@ -199,12 +239,14 @@ public final class PlayerEngine {
     }
 
     public func seek(to seconds: TimeInterval) {
+        finishFade()
         currentTime = seconds
         player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         nowPlaying?.update()
     }
 
     public func stop() {
+        finishFade()
         loadTask?.cancel(); nextTask?.cancel()
         player.removeAllItems()
         state = .idle
@@ -290,8 +332,10 @@ public final class PlayerEngine {
         return repeatMode == .all && !queue.isEmpty ? 0 : nil
     }
 
-    /// Loads `index` as the current track from scratch.
-    private func start(at index: Int) {
+    /// Loads `index` as the current track from scratch. Any fade in progress ends at once,
+    /// unless this is the incoming song of a crossfade.
+    private func start(at index: Int, fading: Bool = false) {
+        if !fading { finishFade() }
         loadTask?.cancel()
         nextTask?.cancel()
         player.removeAllItems()
@@ -360,8 +404,9 @@ public final class PlayerEngine {
             return
         }
         loadingMore = true
+        let preferSongs = prefersSongs
         Task { [weak self] in
-            let page = try? await ytmusic.watchQueueMore(continuation: token)
+            let page = try? await ytmusic.watchQueueMore(continuation: token, preferSongs: preferSongs)
             guard let self else { return }
             loadingMore = false
             guard let page, radioContinuation == token else { return }
@@ -383,8 +428,9 @@ public final class PlayerEngine {
         guard let last = queue.last?.track, autoplaySeed != last.videoId else { return }
         autoplaySeed = last.videoId
         loadingMore = true
+        let preferSongs = prefersSongs
         Task { [weak self] in
-            let wq = try? await ytmusic.watchQueue(videoId: last.videoId, radio: true)
+            let wq = try? await ytmusic.watchQueue(videoId: last.videoId, radio: true, preferSongs: preferSongs)
             guard let self else { return }
             loadingMore = false
             guard let wq, autoplay, queue.last?.track.videoId == last.videoId else { return }
@@ -459,6 +505,75 @@ public final class PlayerEngine {
         // Otherwise AVQueuePlayer advances (or empties); currentItemChanged handles both.
     }
 
+    // MARK: - Crossfade
+
+    /// Starts the fade into the next song when the current one is `crossfade.seconds` from its end.
+    private func crossfadeIfDue() {
+        guard crossfade.isOn, fadingOut == nil, state == .playing, repeatMode != .one,
+              let entry = currentEntry, let d = duration, d > crossfade.seconds * 2,
+              currentTime >= d - crossfade.seconds,
+              let n = nextIndex, crossfade.applies(from: entry.track, to: queue[n].track) else { return }
+        crossfade(to: n, over: crossfade.seconds)
+    }
+
+    /// Hands the current song to a fading-out player and starts `index` on a new one.
+    private func crossfade(to index: Int, over seconds: Double) {
+        finishFade()
+        let outgoing = player
+        // The outgoing player keeps only its song, and stops at its end instead of advancing.
+        for item in outgoing.items().dropFirst() { outgoing.remove(item) }
+        outgoing.actionAtItemEnd = .pause
+        stopObserving(outgoing)
+        fadingOut = outgoing
+
+        let incoming = AVQueuePlayer()
+        incoming.volume = 0
+        incoming.audioOutputDeviceUniqueID = outgoing.audioOutputDeviceUniqueID // same speakers / AirPlay
+        incoming.actionAtItemEnd = repeatMode == .one ? .pause : .advance
+        player = incoming
+        playerGeneration += 1
+        observePlayer()
+        start(at: index, fading: true)
+
+        fadeTask = Task { [weak self] in
+            // The next song's stream may still be resolving; the old one plays on meanwhile.
+            while let engine = self, !Task.isCancelled, engine.state == .loading {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            let begin = ContinuousClock.now
+            while let engine = self, !Task.isCancelled {
+                let t = min(1, (ContinuousClock.now - begin) / .seconds(seconds))
+                // Equal-power curves keep the loudness even through the middle.
+                outgoing.volume = engine.volume * Float(cos(t * .pi / 2))
+                engine.player.volume = engine.volume * Float(sin(t * .pi / 2))
+                if t >= 1 { break }
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            guard !Task.isCancelled, let engine = self, engine.fadingOut === outgoing else { return }
+            engine.fadeTask = nil
+            engine.finishFade()
+        }
+    }
+
+    /// Ends a crossfade now: the old song stops and the new one plays at full volume.
+    private func finishFade() {
+        fadeTask?.cancel()
+        fadeTask = nil
+        guard let outgoing = fadingOut else { return }
+        outgoing.pause()
+        outgoing.removeAllItems()
+        fadingOut = nil
+        player.volume = volume
+    }
+
+    private func stopObserving(_ old: AVQueuePlayer) {
+        observations.forEach { $0.invalidate() }
+        observations = []
+        itemStatusObservation = nil
+        if let timeObserver { old.removeTimeObserver(timeObserver) }
+        timeObserver = nil
+    }
+
     private func observePlayer() {
         observations.append(player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.currentItemChanged() }
@@ -480,8 +595,10 @@ public final class PlayerEngine {
                 // AVFoundation misreports fragmented (DASH) m4a durations, often doubling
                 // them, so the item's own duration is only a last resort.
                 if self.duration == nil, let d = self.player.currentItem?.duration.seconds, d.isFinite, d > 0 { self.duration = d }
+                self.crossfadeIfDue()
             }
         }
+        guard endObserver == nil else { return } // one for all players
         endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification, object: nil, queue: .main) { [weak self] note in
             guard let item = note.object as? AVPlayerItem else { return }
             MainActor.assumeIsolated { self?.trackEnded(item) }

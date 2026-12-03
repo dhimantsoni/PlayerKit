@@ -10,7 +10,7 @@ import Foundation
 /// Sits in front of a slow `StreamResolver`: caches URLs until shortly before they
 /// expire, merges duplicate requests, and caps how many resolves run at once.
 public actor StreamCache {
-    let resolver: any StreamResolver
+    private(set) var resolver: any StreamResolver
     /// Treat URLs as expired this long before googlevideo would, so a track that
     /// starts near the deadline can still finish.
     let expiryMargin: TimeInterval
@@ -62,6 +62,19 @@ public actor StreamCache {
     }
 
     public func isResolving(_ videoId: String) -> Bool { inFlight[videoId] != nil }
+
+    /// How many songs have a usable stream URL right now.
+    public var count: Int { cache.values.filter { $0.expiresAt.timeIntervalSinceNow > expiryMargin }.count }
+
+    /// Forgets every resolved URL (they're looked up again when played).
+    public func removeAll() { cache = [:] }
+
+    /// Uses `resolver` from now on (e.g. another audio quality) and forgets URLs from the old one.
+    /// Lookups already running finish with the old resolver.
+    public func setResolver(_ resolver: any StreamResolver) {
+        self.resolver = resolver
+        cache = [:]
+    }
 
     private func store(_ s: ResolvedStream) {
         cache[s.videoId] = s
