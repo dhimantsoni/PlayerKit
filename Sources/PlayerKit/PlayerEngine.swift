@@ -87,12 +87,15 @@ public final class PlayerEngine {
     /// Called on every track change; the app uses it for scrobbling/history later.
     @ObservationIgnored public var onTrackChange: ((Track?) -> Void)?
 
-    @ObservationIgnored let streams: StreamCache
+    /// Resolved stream URLs; the app shows its size, clears it and swaps the resolver (quality).
+    @ObservationIgnored public let streams: StreamCache
     @ObservationIgnored let ytmusic: YTMusic?
     @ObservationIgnored let player = AVQueuePlayer()
     /// The underlying player, for AirPlay route pickers.
     public var avPlayer: AVPlayer { player }
     @ObservationIgnored private var unshuffledQueue: [QueueEntry]?
+    /// Radios and autoplay use the audio-only song instead of the music video when YouTube has both.
+    @ObservationIgnored public var prefersSongs = false
     /// How many tracks past the preloaded next one to resolve ahead.
     @ObservationIgnored public var prefetchDepth = 2
 
@@ -143,7 +146,7 @@ public final class PlayerEngine {
         // Start the tapped track immediately; fill in the radio behind it.
         play([track], source: "\(track.title) radio")
         autoplaySeed = track.videoId
-        let wq = try await ytmusic.watchQueue(videoId: track.videoId, radio: true)
+        let wq = try await ytmusic.watchQueue(videoId: track.videoId, radio: true, preferSongs: prefersSongs)
         guard currentEntry?.track.videoId == track.videoId, queue.count == 1 else { return }
         let rest = wq.tracks.drop { $0.videoId == track.videoId }
         appendAutoplay(Array(rest))
@@ -360,8 +363,9 @@ public final class PlayerEngine {
             return
         }
         loadingMore = true
+        let preferSongs = prefersSongs
         Task { [weak self] in
-            let page = try? await ytmusic.watchQueueMore(continuation: token)
+            let page = try? await ytmusic.watchQueueMore(continuation: token, preferSongs: preferSongs)
             guard let self else { return }
             loadingMore = false
             guard let page, radioContinuation == token else { return }
@@ -383,8 +387,9 @@ public final class PlayerEngine {
         guard let last = queue.last?.track, autoplaySeed != last.videoId else { return }
         autoplaySeed = last.videoId
         loadingMore = true
+        let preferSongs = prefersSongs
         Task { [weak self] in
-            let wq = try? await ytmusic.watchQueue(videoId: last.videoId, radio: true)
+            let wq = try? await ytmusic.watchQueue(videoId: last.videoId, radio: true, preferSongs: preferSongs)
             guard let self else { return }
             loadingMore = false
             guard let wq, autoplay, queue.last?.track.videoId == last.videoId else { return }
