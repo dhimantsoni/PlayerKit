@@ -157,3 +157,24 @@ struct InstantResolver: StreamResolver {
         #expect(try await cache.stream(for: "a").formatId == "140")
     }
 }
+
+@Suite struct CrossfadeTests {
+    func track(_ id: String, album: String?) -> Track {
+        let albumJSON = album.map { #","album":{"name":"A","id":"\#($0)"}"# } ?? ""
+        let json = #"{"videoId":"\#(id)","title":"\#(id)","artists":[],"thumbnails":[],"isExplicit":false\#(albumJSON)}"#
+        return try! JSONDecoder().decode(Track.self, from: Data(json.utf8))
+    }
+
+    @Test func keepsAlbumsGaplessOnlyWithinOneAlbum() {
+        var fade = Crossfade(isOn: true)
+        let a1 = track("1", album: "MPREb_a"), a2 = track("2", album: "MPREb_a")
+        let b1 = track("3", album: "MPREb_b"), loose = track("4", album: nil)
+        #expect(!fade.applies(from: a1, to: a2))   // same album: gapless
+        #expect(fade.applies(from: a2, to: b1))    // another album: fades
+        #expect(fade.applies(from: loose, to: loose))
+        fade.keepsAlbumsGapless = false
+        #expect(fade.applies(from: a1, to: a2))
+        fade.isOn = false
+        #expect(!fade.applies(from: a2, to: b1))
+    }
+}
