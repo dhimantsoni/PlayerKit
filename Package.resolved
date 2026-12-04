@@ -1,0 +1,14 @@
+{
+  "pins" : [
+    {
+      "identity" : "ytmusickit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/dhimantsoni/YTMusicKit.git",
+      "state" : {
+        "revision" : "ebf3d82f27a7e704135c104744f87bc5df3e8d43",
+        "version" : "0.7.0"
+      }
+    }
+  ],
+  "version" : 2
+}
