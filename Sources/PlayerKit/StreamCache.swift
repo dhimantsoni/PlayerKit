@@ -18,16 +18,25 @@ public actor StreamCache {
 
     private var cache: [String: ResolvedStream] = [:]
     private var inFlight: [String: Task<ResolvedStream, Error>] = [:]
+    /// Songs being resolved because they're wanted now (not prefetched).
+    private var wanted: Set<String> = []
+    /// Prefetches waiting for the wanted songs to finish first.
+    private var queued: Set<String> = []
 
     public init(resolver: any StreamResolver, maxConcurrent: Int = 3, expiryMargin: TimeInterval = 30 * 60) {
         self.resolver = resolver
         self.expiryMargin = expiryMargin
         slots = AsyncSemaphore(maxConcurrent)
+        resolver.prepare()
     }
 
     /// A fresh stream for `videoId`, resolving it if needed. `forceRefresh` drops the
     /// cached URL first (use it after a 403/expired playback error).
     public func stream(for videoId: String, forceRefresh: Bool = false) async throws -> ResolvedStream {
+        try await stream(for: videoId, forceRefresh: forceRefresh, prefetching: false)
+    }
+
+    private func stream(for videoId: String, forceRefresh: Bool, prefetching: Bool) async throws -> ResolvedStream {
         if forceRefresh { cache[videoId] = nil }
         if let s = cached(videoId) { return s }
         if let task = inFlight[videoId] { return try await task.value }
@@ -35,9 +44,11 @@ public actor StreamCache {
         let task = Task { [resolver, slots] in
             await slots.wait()
             defer { Task { await slots.signal() } }
-            return try await resolver.resolve(videoId: videoId)
+            return try await resolver.resolve(videoId: videoId, prefetching: prefetching)
         }
         inFlight[videoId] = task
+        if !prefetching { wanted.insert(videoId) }
+        defer { wanted.remove(videoId) }
         do {
             let s = try await task.value
             inFlight[videoId] = nil
@@ -49,12 +60,26 @@ public actor StreamCache {
         }
     }
 
-    /// Starts resolving in the background; errors are ignored (they'll surface on play).
+    /// Starts resolving in the background once the songs wanted now are resolved, so they
+    /// don't compete; errors are ignored (they'll surface on play).
     public func prefetch(_ videoIds: [String]) {
-        for id in videoIds where cached(id) == nil && inFlight[id] == nil {
-            Task { _ = try? await self.stream(for: id) }
+        for id in videoIds where cached(id) == nil && inFlight[id] == nil && !queued.contains(id) {
+            queued.insert(id)
+            Task {
+                await self.waitForWanted()
+                await self.dequeue(id)
+                _ = try? await self.stream(for: id, forceRefresh: false, prefetching: true)
+            }
         }
     }
+
+    private func waitForWanted() async {
+        for task in wanted.compactMap({ inFlight[$0] }) {
+            _ = try? await task.value
+        }
+    }
+
+    private func dequeue(_ id: String) { queued.remove(id) }
 
     public func cached(_ videoId: String) -> ResolvedStream? {
         guard let s = cache[videoId], s.expiresAt.timeIntervalSinceNow > expiryMargin else { return nil }
@@ -73,6 +98,7 @@ public actor StreamCache {
     /// Lookups already running finish with the old resolver.
     public func setResolver(_ resolver: any StreamResolver) {
         self.resolver = resolver
+        resolver.prepare()
         cache = [:]
     }
 
