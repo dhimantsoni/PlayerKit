@@ -8,11 +8,12 @@ let package = Package(
         .library(name: "PlayerKit", targets: ["PlayerKit"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/dhimantsoni/YTMusicKit.git", from: "0.6.0"),
+        .package(url: "https://github.com/dhimantsoni/YTMusicKit.git", from: "0.10.0"),
     ],
     targets: [
-        // Stream resolving (yt-dlp) + AVQueuePlayer playback engine.
-        .target(name: "PlayerKit", dependencies: ["YTMusicKit"]),
+        // Stream resolving (native with JavaScriptCore, or yt-dlp) + AVQueuePlayer playback engine.
+        // Solver/ holds yt-dlp's challenge solver scripts (github.com/yt-dlp/ejs), unmodified.
+        .target(name: "PlayerKit", dependencies: ["YTMusicKit"], resources: [.copy("Solver")]),
         .testTarget(name: "PlayerKitTests", dependencies: ["PlayerKit", "YTMusicKit"]),
     ]
 )

@@ -67,7 +67,7 @@ public actor StreamCache {
             queued.insert(id)
             Task {
                 await self.waitForWanted()
-                await self.dequeue(id)
+                self.dequeue(id)
                 _ = try? await self.stream(for: id, forceRefresh: false, prefetching: true)
             }
         }

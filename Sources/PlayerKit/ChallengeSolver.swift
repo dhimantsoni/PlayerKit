@@ -1,0 +1,206 @@
+//
+//  ChallengeSolver.swift
+//  PlayerKit
+//
+//  Created by Dhimant Soni on 12/4/26.
+//
+
+import Foundation
+import JavaScriptCore
+
+/// Solves YouTube's player challenges (the scrambled signature and the `n` parameter of
+/// stream URLs) with yt-dlp's solver scripts (Solver/, from github.com/yt-dlp/ejs) in
+/// JavaScriptCore. The player JavaScript is downloaded once per version and preprocessed
+/// (~2 s), both kept on disk; after that a song's challenges take ~40 ms.
+actor ChallengeSolver {
+    /// The player version the stream request must name (`signatureTimestamp`).
+    struct Player: Sendable, Equatable {
+        let id: String
+        let signatureTimestamp: Int
+    }
+
+    enum SolverError: Error, CustomStringConvertible {
+        case noPlayer(String)
+        case script(String)
+        case unsolved(String)
+
+        var description: String {
+            switch self {
+            case .noPlayer(let m): "Couldn't load YouTube's player: \(m)"
+            case .script(let m): "Challenge solver failed: \(m)"
+            case .unsolved(let m): "Challenge not solved: \(m)"
+            }
+        }
+    }
+
+    /// The ejs release in Solver/ (part of the preprocessed player's cache name).
+    static let solverVersion = "0.8.0"
+    /// How long to trust the player version before asking YouTube again.
+    static let recheckInterval: TimeInterval = 3600
+
+    private let folder: URL
+    private let session: URLSession
+    private var context: JSContext?
+    private var player: Player?
+    private var checkedAt: Date?
+    private var loading: Task<Player, Error>?
+
+    init(cacheFolder: URL, session: URLSession = .shared) {
+        folder = cacheFolder
+        self.session = session
+    }
+
+    /// The current player, loaded into the solver.
+    func currentPlayer() async throws -> Player {
+        if let player, let checkedAt, Date().timeIntervalSince(checkedAt) < Self.recheckInterval { return player }
+        if let loading { return try await loading.value }
+        let task = Task { try await self.refresh() }
+        loading = task
+        defer { loading = nil }
+        return try await task.value
+    }
+
+    /// Asks YouTube for the player version again next time (after a stream didn't work).
+    func recheck() { checkedAt = nil }
+
+    /// Answers for `n` and signature challenges, keyed by challenge.
+    func solve(n: [String], signatures: [String]) throws -> (n: [String: String], signatures: [String: String]) {
+        guard let context else { throw SolverError.noPlayer("not loaded") }
+        var requests: [[String: Any]] = []
+        if !n.isEmpty { requests.append(["type": "n", "challenges": n]) }
+        if !signatures.isEmpty { requests.append(["type": "sig", "challenges": signatures]) }
+        guard !requests.isEmpty else { return ([:], [:]) }
+        let input = String(decoding: try JSONSerialization.data(withJSONObject: ["type": "preprocessed", "requests": requests]),
+                           as: UTF8.self)
+        // The preprocessed player (~4 MB) stays in the context rather than being passed in each time.
+        let output = try run(context, "(() => { const i = \(input); i.preprocessed_player = globalThis.encorePlayer; return JSON.stringify(jsc(i)); })()")
+        let responses = try Self.responses(output, count: requests.count)
+        var answers: (n: [String: String], signatures: [String: String]) = ([:], [:])
+        for (request, data) in zip(requests, responses) {
+            if request["type"] as? String == "n" { answers.n = data } else { answers.signatures = data }
+        }
+        return answers
+    }
+
+    // MARK: Loading the player
+
+    private func refresh() async throws -> Player {
+        let id = try await latestPlayerId()
+        if let player, player.id == id, context != nil {
+            checkedAt = Date()
+            return player
+        }
+        let source = try await playerSource(id)
+        guard let sts = Self.signatureTimestamp(in: source) else { throw SolverError.noPlayer("no signatureTimestamp in player \(id)") }
+        let context = try Self.makeContext()
+        let preprocessedFile = folder.appendingPathComponent("\(id)-tv.ejs-\(Self.solverVersion).js")
+        var preprocessed = try? String(contentsOf: preprocessedFile, encoding: .utf8)
+        if preprocessed == nil {
+            let input = String(decoding: try JSONSerialization.data(withJSONObject: [
+                "type": "player", "player": source, "requests": [], "output_preprocessed": true,
+            ]), as: UTF8.self)
+            let output = try run(context, "JSON.stringify(jsc(\(input)))")
+            guard let object = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
+                  object["type"] as? String == "result", let text = object["preprocessed_player"] as? String else {
+                throw SolverError.script("preprocessing player \(id): \(output.prefix(200))")
+            }
+            preprocessed = text
+            try? text.write(to: preprocessedFile, atomically: true, encoding: .utf8)
+        }
+        context.setObject(preprocessed, forKeyedSubscript: "encorePlayer" as NSString)
+        self.context = context
+        let player = Player(id: id, signatureTimestamp: sts)
+        self.player = player
+        checkedAt = Date()
+        removeOtherPlayers(keeping: id)
+        return player
+    }
+
+    /// The player version YouTube's embed API names right now.
+    private func latestPlayerId() async throws -> String {
+        let (data, _) = try await session.data(from: URL(string: "https://www.youtube.com/iframe_api")!)
+        guard let id = Self.playerId(in: String(decoding: data, as: UTF8.self)) else {
+            throw SolverError.noPlayer("no player version in iframe_api")
+        }
+        return id
+    }
+
+    /// The "tv" variant of the player JavaScript (the one yt-dlp uses), from disk or YouTube.
+    private func playerSource(_ id: String) async throws -> String {
+        let file = folder.appendingPathComponent("\(id)-tv.js")
+        if let source = try? String(contentsOf: file, encoding: .utf8) { return source }
+        let url = URL(string: "https://www.youtube.com/s/player/\(id)/tv-player-ias.vflset/tv-player-ias.js")!
+        let (data, response) = try await session.data(from: url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw SolverError.noPlayer("player \(id) download failed") }
+        let source = String(decoding: data, as: UTF8.self)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? source.write(to: file, atomically: true, encoding: .utf8)
+        return source
+    }
+
+    private func removeOtherPlayers(keeping id: String) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        for file in files where !file.lastPathComponent.hasPrefix(id + "-") {
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    // MARK: JavaScript
+
+    private static func makeContext() throws -> JSContext {
+        guard let context = JSContext(),
+              let lib = Bundle.module.url(forResource: "yt.solver.lib.min", withExtension: "js", subdirectory: "Solver"),
+              let core = Bundle.module.url(forResource: "yt.solver.core.min", withExtension: "js", subdirectory: "Solver") else {
+            throw SolverError.script("solver scripts missing")
+        }
+        let solver = ChallengeSolver.self
+        _ = try solver.evaluate(context, String(contentsOf: lib, encoding: .utf8))
+        _ = try solver.evaluate(context, "Object.assign(globalThis, lib);")
+        _ = try solver.evaluate(context, String(contentsOf: core, encoding: .utf8))
+        return context
+    }
+
+    private func run(_ context: JSContext, _ script: String) throws -> String {
+        try Self.evaluate(context, script)
+    }
+
+    /// Runs `script`, turning a JavaScript exception into an error.
+    private static func evaluate(_ context: JSContext, _ script: String) throws -> String {
+        context.exception = nil
+        let value = context.evaluateScript(script)
+        if let exception = context.exception {
+            context.exception = nil
+            throw SolverError.script(exception.toString() ?? "exception")
+        }
+        return value?.toString() ?? ""
+    }
+
+    // MARK: Parsing
+
+    static func playerId(in iframeAPI: String) -> String? {
+        guard let match = iframeAPI.firstMatch(of: #/player\\?/([0-9a-fA-F]{8})\\?//#) else { return nil }
+        return String(match.1)
+    }
+
+    static func signatureTimestamp(in source: String) -> Int? {
+        guard let match = source.firstMatch(of: #/(?:signatureTimestamp|sts)\s*:\s*([0-9]{5})/#) else { return nil }
+        return Int(match.1)
+    }
+
+    /// The `data` of each response in a `jsc` result.
+    static func responses(_ output: String, count: Int) throws -> [[String: String]] {
+        guard let object = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any] else {
+            throw SolverError.script("unexpected output")
+        }
+        guard object["type"] as? String == "result", let responses = object["responses"] as? [[String: Any]],
+              responses.count == count else {
+            throw SolverError.script(object["error"] as? String ?? String(output.prefix(200)))
+        }
+        return try responses.map { response in
+            guard response["type"] as? String == "result", let data = response["data"] as? [String: String] else {
+                throw SolverError.unsolved(response["error"] as? String ?? "no answer")
+            }
+            return data
+        }
+    }
+}

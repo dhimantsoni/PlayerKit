@@ -5,6 +5,13 @@ needs `yt-dlp` and `deno` (in `~/.local/bin` or Homebrew).
 
 
 - `StreamResolver` protocol, `ResolvedStream` (URL, headers, itag, expiry from the URL's `expire`).
+- `NativeResolver`: for signed-in Premium listeners, one request to YouTube Music's player
+  endpoint (YTMusicKit's `playerStreams`) plus the challenges solved in JavaScriptCore by
+  `ChallengeSolver`, which runs yt-dlp's solver scripts (`Sources/PlayerKit/Solver`, from
+  [yt-dlp/ejs](https://github.com/yt-dlp/ejs)). The player JavaScript is downloaded and
+  preprocessed once per version (~2.5 s, kept on disk); after that a song takes ~0.2–0.3 s.
+  Signed out, without Premium, or when something fails, it hands over to its `fallback`
+  (a `YTDLPResolver`); after a failure the fallback keeps going for 10 minutes.
 - `YTDLPResolver`: runs `yt-dlp -J` with a cookies.txt generated from your saved headers
   (`~/Library/Application Support/YTMusicClient/cookies.txt`, mode 600). It keeps two yt-dlp
   processes started and waiting for a URL (starting one takes ~6s on macOS, mostly the system
