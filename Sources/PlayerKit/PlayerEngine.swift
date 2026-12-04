@@ -241,7 +241,9 @@ public final class PlayerEngine {
     public func seek(to seconds: TimeInterval) {
         finishFade()
         currentTime = seconds
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.nowPlaying?.update() }
+        }
         nowPlaying?.update()
     }
 
@@ -586,6 +588,8 @@ public final class PlayerEngine {
                 case .playing: if state == .loading { state = .playing }
                 default: break
                 }
+                // Buffering, playing and pausing change whether the widget's clock moves.
+                nowPlaying?.update()
             }
         })
         timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(seconds: 0.5, preferredTimescale: 600), queue: .main) { [weak self] time in

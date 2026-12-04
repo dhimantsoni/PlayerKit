@@ -24,6 +24,9 @@ final class NowPlayingBridge {
         registerCommands()
     }
 
+    /// Sends the song, its position and whether it's moving. macOS advances the widget's
+    /// clock from the last position at the given rate, so this must run whenever audio
+    /// starts, stops or jumps (not just when the song changes).
     func update() {
         guard let engine, let track = engine.currentTrack else {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
@@ -33,8 +36,9 @@ final class NowPlayingBridge {
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: track.title,
             MPMediaItemPropertyArtist: track.artistLine,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: engine.currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: engine.isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed(engine),
+            // Moving only while audio is actually coming out (not while it buffers).
+            MPNowPlayingInfoPropertyPlaybackRate: engine.player.timeControlStatus == .playing ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
         ]
         if let album = track.album?.name { info[MPMediaItemPropertyAlbumTitle] = album }
@@ -49,6 +53,13 @@ final class NowPlayingBridge {
         case .paused: .paused
         case .idle, .failed: .stopped
         }
+    }
+
+    /// The player's own position (the engine's copy is only refreshed twice a second).
+    private func elapsed(_ engine: PlayerEngine) -> TimeInterval {
+        guard engine.player.currentItem != nil else { return engine.currentTime }
+        let t = engine.player.currentTime().seconds
+        return t.isFinite ? max(t, 0) : engine.currentTime
     }
 
     private func loadArtwork(for track: Track) {
