@@ -9,14 +9,23 @@ import Foundation
 import YTMusicKit
 
 /// Resolves streams by running `yt-dlp -J`. Needs a JS runtime (deno) on PATH for
-/// YouTube's challenge, and Premium cookies for itag 141. Takes ~8s per track, so the
-/// player always goes through `StreamCache`, which prefetches.
+/// YouTube's challenge, and Premium cookies for itag 141.
+///
+/// Tuned (the default), it keeps yt-dlp processes started and waiting (see `WarmProcesses`)
+/// and asks YouTube only what audio needs: one client, no HLS manifest, no watch page or
+/// client config. That took a clicked song from ~10 s to ~2.5 s signed in (web_music,
+/// Premium 141) and ~1.3 s signed out (visionos, 140). If the tuned run fails, it tries
+/// again with yt-dlp's defaults. The player still goes through `StreamCache`, which prefetches.
 public struct YTDLPResolver: StreamResolver {
     public var executable: URL
     public var cookiesFile: URL?
     /// Prefer 256k AAC (Premium), then 128k AAC, then any m4a, then any audio.
     public var format = "141/140/bestaudio[ext=m4a]/bestaudio"
     public var extraArguments: [String] = []
+    /// Pre-started processes and the trimmed YouTube requests; off runs yt-dlp's defaults,
+    /// one new process per song.
+    public var isTuned = true
+    private let warm = WarmProcesses()
 
     /// Directories searched for yt-dlp and deno (GUI apps don't inherit the shell PATH).
     public static let searchPaths: [String] = [
@@ -45,12 +54,54 @@ public struct YTDLPResolver: StreamResolver {
     }
 
     public func resolve(videoId: String) async throws -> ResolvedStream {
+        try await resolve(videoId: videoId, prefetching: false)
+    }
+
+    /// Prefetches leave one waiting process for the next song you pick.
+    public func resolve(videoId: String, prefetching: Bool) async throws -> ResolvedStream {
+        let url = "https://music.youtube.com/watch?v=\(videoId)"
+        if isTuned {
+            do {
+                let process = try await warm.take(warmRecipe, leaving: prefetching ? 1 : 0)
+                return try Self.stream(from: try await process.finish(input: url + "\n"), videoId: videoId)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall through: YouTube may have changed what the trimmed requests need.
+            }
+        }
+        let result = try await ProcessRunner.run(executable, baseArguments + [url], pathPrefix: Self.searchPaths)
+        return try Self.stream(from: result, videoId: videoId)
+    }
+
+    /// Starts the waiting processes, so the first song doesn't wait for yt-dlp to start.
+    public func prepare() {
+        guard isTuned else { return }
+        let recipe = warmRecipe
+        Task { [warm] in await warm.prepare(recipe) }
+    }
+
+    private var signedIn: Bool { cookiesFile != nil || extraArguments.contains("--cookies-from-browser") }
+
+    private var baseArguments: [String] {
         var args = ["-J", "--no-playlist", "--no-warnings", "-f", format]
         if let cookiesFile { args += ["--cookies", cookiesFile.path] }
-        args += extraArguments
-        args.append("https://music.youtube.com/watch?v=\(videoId)")
+        return args + extraArguments
+    }
 
-        let result = try await ProcessRunner.run(executable, args, pathPrefix: Self.searchPaths)
+    /// One client (web_music is the one that gets Premium audio when signed in; visionos
+    /// is the quickest signed out), no HLS manifest, and no watch page or client config.
+    var tunedArguments: [String] {
+        let client = signedIn ? "web_music" : "visionos"
+        return ["--extractor-args", "youtube:player_client=\(client);skip=hls;player_skip=webpage,configs"]
+    }
+
+    private var warmRecipe: WarmProcesses.Recipe {
+        .init(executable: executable, arguments: baseArguments + tunedArguments + ["--batch-file", "-"],
+              pathPrefix: Self.searchPaths)
+    }
+
+    private static func stream(from result: ProcessRunner.Result, videoId: String) throws -> ResolvedStream {
         guard result.status == 0 else {
             let msg = result.stderr.split(separator: "\n").last { $0.contains("ERROR") }.map(String.init) ?? result.stderr
             throw StreamError.resolveFailed(videoId: videoId, message: msg.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -86,7 +137,7 @@ extension BrowserAuth {
     }
 }
 
-/// Async `Process` wrapper that drains both pipes and kills the process on task cancellation.
+/// Runs a process to the end (see `RunningProcess`); cancelling the task stops it.
 enum ProcessRunner {
     struct Result: Sendable {
         var stdout: Data
@@ -94,52 +145,7 @@ enum ProcessRunner {
         var status: Int32
     }
 
-    private final class Box: @unchecked Sendable {
-        let process = Process()
-        var out = Data()
-        var err = Data()
-    }
-
     static func run(_ executable: URL, _ arguments: [String], pathPrefix: [String]) async throws -> Result {
-        let box = Box()
-        let p = box.process
-        p.executableURL = executable
-        p.arguments = arguments
-        var env = ProcessInfo.processInfo.environment
-        env["PATH"] = (pathPrefix + [env["PATH"] ?? "/usr/bin:/bin"]).joined(separator: ":")
-        p.environment = env
-        let outPipe = Pipe(), errPipe = Pipe()
-        p.standardOutput = outPipe
-        p.standardError = errPipe
-        p.standardInput = FileHandle.nullDevice
-
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Result, Error>) in
-                let group = DispatchGroup()
-                group.enter()
-                DispatchQueue.global().async { box.out = outPipe.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-                group.enter()
-                DispatchQueue.global().async { box.err = errPipe.fileHandleForReading.readDataToEndOfFile(); group.leave() }
-                p.terminationHandler = { proc in
-                    group.notify(queue: .global()) {
-                        if Task.isCancelled || proc.terminationReason == .uncaughtSignal {
-                            cont.resume(throwing: CancellationError())
-                        } else {
-                            cont.resume(returning: Result(stdout: box.out, stderr: String(decoding: box.err, as: UTF8.self),
-                                                          status: proc.terminationStatus))
-                        }
-                    }
-                }
-                do { try p.run() } catch {
-                    // Close our write ends so the readers finish, then report the launch error.
-                    try? outPipe.fileHandleForWriting.close()
-                    try? errPipe.fileHandleForWriting.close()
-                    p.terminationHandler = nil
-                    cont.resume(throwing: error)
-                }
-            }
-        } onCancel: {
-            if box.process.isRunning { box.process.terminate() }
-        }
+        try await RunningProcess(executable, arguments, pathPrefix: pathPrefix).finish()
     }
 }

@@ -6,9 +6,15 @@ needs `yt-dlp` and `deno` (in `~/.local/bin` or Homebrew).
 
 - `StreamResolver` protocol, `ResolvedStream` (URL, headers, itag, expiry from the URL's `expire`).
 - `YTDLPResolver`: runs `yt-dlp -J` with a cookies.txt generated from your saved headers
-  (`~/Library/Application Support/YTMusicClient/cookies.txt`, mode 600). ~8–10s per track.
+  (`~/Library/Application Support/YTMusicClient/cookies.txt`, mode 600). It keeps two yt-dlp
+  processes started and waiting for a URL (starting one takes ~6s on macOS, mostly the system
+  checking each library it loads) and asks YouTube only what audio needs: one client
+  (web_music signed in, visionos signed out), no HLS, no watch page or client config. A clicked
+  song takes ~2.5–3s signed in (Premium itag 141), ~1.3s signed out; if the tuned run fails it
+  retries with yt-dlp's defaults (~8–10s). `isTuned = false` turns it off.
 - `StreamCache`: caches URLs until 30 min before expiry, merges duplicate requests,
-  runs at most 3 resolves at once, prefetches.
+  runs at most 3 resolves at once, prefetches (after the songs wanted now, and leaving
+  one waiting yt-dlp for the next click).
 - `PlayerEngine` (`@Observable`, main actor): `AVQueuePlayer` with the current and next
   track loaded (gapless), 2 more resolved ahead, radio queues extended automatically,
   repeat off/all/one, play next / add to queue / reorder, retry-once on expired URLs.

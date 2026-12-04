@@ -43,6 +43,18 @@ public struct ResolvedStream: Sendable, Hashable {
 /// native one can replace it without touching the player.
 public protocol StreamResolver: Sendable {
     func resolve(videoId: String) async throws -> ResolvedStream
+    /// `prefetching`: nobody is waiting for this one yet, so it shouldn't use what a song
+    /// wanted now would need.
+    func resolve(videoId: String, prefetching: Bool) async throws -> ResolvedStream
+    /// Gets ready ahead of the first song (yt-dlp: starts its waiting processes).
+    func prepare()
+}
+
+public extension StreamResolver {
+    func resolve(videoId: String, prefetching: Bool) async throws -> ResolvedStream {
+        try await resolve(videoId: videoId)
+    }
+    func prepare() {}
 }
 
 public enum StreamError: Error, CustomStringConvertible, Sendable {
