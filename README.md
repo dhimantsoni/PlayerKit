@@ -27,3 +27,7 @@ swift run ytm-cli play <videoId> [--for 60]       # the track + its radio
 swift run ytm-cli play --playlist <id>
 # then type: n next · p previous · t play/pause · s <sec> seek · r repeat · l queue · q quit
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
