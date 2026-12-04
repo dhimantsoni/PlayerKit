@@ -72,7 +72,8 @@ public struct NativeResolver: StreamResolver {
               let cipher = format.cipher else { throw failure(videoId, "no stream in \(itags)") }
 
         let n = URLComponents(string: cipher.url)?.queryItems?.first { $0.name == "n" }?.value
-        let answers = try await solver.solve(n: n.map { [$0] } ?? [], signatures: cipher.signature.map { [$0] } ?? [])
+        let answers = try await solver.solve(n: n.map { [$0] } ?? [], signatures: cipher.signature.map { [$0] } ?? [],
+                                             player: player)
         var replacements: [String: String] = [:]
         if let n {
             guard let solved = answers.n[n] else { throw failure(videoId, "n challenge unsolved") }

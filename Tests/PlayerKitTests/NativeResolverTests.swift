@@ -75,10 +75,17 @@ import Testing
         let player = try await solver.currentPlayer()
         print("player \(player.id) sts \(player.signatureTimestamp) loaded in \(Date().timeIntervalSince(start))s")
         start = Date()
-        let answers = try await solver.solve(n: ["ZdZIqFPQK-Ty8wId"], signatures: [])
+        let answers = try await solver.solve(n: ["ZdZIqFPQK-Ty8wId"], signatures: [], player: player)
         print("solved in \(Date().timeIntervalSince(start))s")
         let solved = try #require(answers.n["ZdZIqFPQK-Ty8wId"])
         #expect(!solved.isEmpty && solved != "ZdZIqFPQK-Ty8wId")
+        // A recheck runs in the background: the loaded player comes back without waiting.
+        await solver.recheck()
+        start = Date()
+        #expect(try await solver.currentPlayer() == player)
+        let wait = Date().timeIntervalSince(start)
+        print("player during a recheck in \(wait)s")
+        #expect(wait < 0.05)
         // A second solver reuses the preprocessed player from disk.
         start = Date()
         _ = try await ChallengeSolver(cacheFolder: folder).currentPlayer()

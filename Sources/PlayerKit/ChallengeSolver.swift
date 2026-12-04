@@ -35,12 +35,16 @@ actor ChallengeSolver {
 
     /// The ejs release in Solver/ (part of the preprocessed player's cache name).
     static let solverVersion = "0.8.0"
-    /// How long to trust the player version before asking YouTube again.
+    /// How long to trust the player version before asking YouTube again (in the background).
     static let recheckInterval: TimeInterval = 3600
+    /// How long the previous player stays loaded after a new one arrives, for songs whose
+    /// stream request already named it.
+    static let previousPlayerGrace: Duration = .seconds(60)
 
     private let folder: URL
     private let session: URLSession
-    private var context: JSContext?
+    /// Loaded players by id: the current one, plus the previous one for a minute after a switch.
+    private var contexts: [String: JSContext] = [:]
     private var player: Player?
     private var checkedAt: Date?
     private var loading: Task<Player, Error>?
@@ -50,22 +54,27 @@ actor ChallengeSolver {
         self.session = session
     }
 
-    /// The current player, loaded into the solver.
+    /// The current player, loaded into the solver. Only the first call waits for YouTube;
+    /// after that the version check runs in the background once an hour, and songs keep
+    /// using the loaded player until a new one is ready.
     func currentPlayer() async throws -> Player {
-        if let player, let checkedAt, Date().timeIntervalSince(checkedAt) < Self.recheckInterval { return player }
-        if let loading { return try await loading.value }
-        let task = Task { try await self.refresh() }
-        loading = task
-        defer { loading = nil }
-        return try await task.value
+        if let player, contexts[player.id] != nil {
+            if checkedAt.map({ Date().timeIntervalSince($0) >= Self.recheckInterval }) ?? true { _ = startLoading() }
+            return player
+        }
+        return try await startLoading().value
     }
 
-    /// Asks YouTube for the player version again next time (after a stream didn't work).
-    func recheck() { checkedAt = nil }
+    /// Checks the player version now, in the background (after a stream didn't work).
+    func recheck() {
+        checkedAt = nil
+        _ = startLoading()
+    }
 
-    /// Answers for `n` and signature challenges, keyed by challenge.
-    func solve(n: [String], signatures: [String]) throws -> (n: [String: String], signatures: [String: String]) {
-        guard let context else { throw SolverError.noPlayer("not loaded") }
+    /// Answers for `n` and signature challenges, keyed by challenge, from `player`: the one the
+    /// stream request named, even if a newer one has loaded since.
+    func solve(n: [String], signatures: [String], player: Player) throws -> (n: [String: String], signatures: [String: String]) {
+        guard let context = contexts[player.id] else { throw SolverError.noPlayer("player \(player.id) not loaded") }
         var requests: [[String: Any]] = []
         if !n.isEmpty { requests.append(["type": "n", "challenges": n]) }
         if !signatures.isEmpty { requests.append(["type": "sig", "challenges": signatures]) }
@@ -84,9 +93,21 @@ actor ChallengeSolver {
 
     // MARK: Loading the player
 
+    /// The check that's running, or a new one.
+    private func startLoading() -> Task<Player, Error> {
+        if let loading { return loading }
+        let task = Task { try await self.refresh() }
+        loading = task
+        Task {
+            _ = try? await task.value
+            self.loading = nil
+        }
+        return task
+    }
+
     private func refresh() async throws -> Player {
         let id = try await latestPlayerId()
-        if let player, player.id == id, context != nil {
+        if let player, player.id == id, contexts[id] != nil {
             checkedAt = Date()
             return player
         }
@@ -108,12 +129,25 @@ actor ChallengeSolver {
             try? text.write(to: preprocessedFile, atomically: true, encoding: .utf8)
         }
         context.setObject(preprocessed, forKeyedSubscript: "encorePlayer" as NSString)
-        self.context = context
+        let previous = self.player?.id
+        contexts[id] = context
         let player = Player(id: id, signatureTimestamp: sts)
         self.player = player
         checkedAt = Date()
         removeOtherPlayers(keeping: id)
+        if let previous, previous != id {
+            Task {
+                try? await Task.sleep(for: Self.previousPlayerGrace)
+                self.unload(previous)
+            }
+        }
         return player
+    }
+
+    /// Frees a player that's no longer current (~80 MB each).
+    private func unload(_ id: String) {
+        guard id != player?.id else { return }
+        contexts[id] = nil
     }
 
     /// The player version YouTube's embed API names right now.
