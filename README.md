@@ -33,7 +33,7 @@ Gotcha: AVFoundation misreports the duration of YouTube's fragmented m4a streams
 2x) and would play silence to that length. Items get `forwardPlaybackEndTime` set to
 YouTube's duration, and the UI shows YouTube's duration.
 
-Try it from the YTMusicClient repo:
+Try it from the [EncoreForYTMusic](https://github.com/dhimantsoni/EncoreForYTMusic) repo:
 
 ```bash
 swift run ytm-cli play <videoId> [--for 60]       # the track + its radio
