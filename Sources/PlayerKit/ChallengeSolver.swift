@@ -11,7 +11,9 @@ import JavaScriptCore
 /// Solves YouTube's player challenges (the scrambled signature and the `n` parameter of
 /// stream URLs) with yt-dlp's solver scripts (Solver/, from github.com/yt-dlp/ejs) in
 /// JavaScriptCore. The player JavaScript is downloaded once per version and preprocessed
-/// (~2 s), both kept on disk; after that a song's challenges take ~40 ms.
+/// (~2 s), both kept on disk; after that a song's challenges take ~40 ms. After
+/// `idleTimeout` without solving, the loaded player (~80 MB) is freed; the next song
+/// loads it back from disk (~0.3 s).
 actor ChallengeSolver {
     /// The player version the stream request must name (`signatureTimestamp`).
     struct Player: Sendable, Equatable {
@@ -40,6 +42,8 @@ actor ChallengeSolver {
     /// How long the previous player stays loaded after a new one arrives, for songs whose
     /// stream request already named it.
     static let previousPlayerGrace: Duration = .seconds(60)
+    /// How long the player stays loaded without being used.
+    static let defaultIdleTimeout: Duration = .seconds(300)
 
     private let folder: URL
     private let session: URLSession
@@ -48,16 +52,24 @@ actor ChallengeSolver {
     private var player: Player?
     private var checkedAt: Date?
     private var loading: Task<Player, Error>?
+    private let idleTimeout: Duration
+    /// Bumped on every use; an idle check only frees the player if nothing used it since.
+    private var uses = 0
 
-    init(cacheFolder: URL, session: URLSession = .shared) {
+    init(cacheFolder: URL, session: URLSession = .shared, idleTimeout: Duration = ChallengeSolver.defaultIdleTimeout) {
         folder = cacheFolder
         self.session = session
+        self.idleTimeout = idleTimeout
     }
+
+    /// Whether a player is loaded in JavaScriptCore (for tests).
+    var isLoaded: Bool { !contexts.isEmpty }
 
     /// The current player, loaded into the solver. Only the first call waits for YouTube;
     /// after that the version check runs in the background once an hour, and songs keep
     /// using the loaded player until a new one is ready.
     func currentPlayer() async throws -> Player {
+        used()
         if let player, contexts[player.id] != nil {
             if checkedAt.map({ Date().timeIntervalSince($0) >= Self.recheckInterval }) ?? true { _ = startLoading() }
             return player
@@ -74,6 +86,7 @@ actor ChallengeSolver {
     /// Answers for `n` and signature challenges, keyed by challenge, from `player`: the one the
     /// stream request named, even if a newer one has loaded since.
     func solve(n: [String], signatures: [String], player: Player) throws -> (n: [String: String], signatures: [String: String]) {
+        used()
         guard let context = contexts[player.id] else { throw SolverError.noPlayer("player \(player.id) not loaded") }
         var requests: [[String: Any]] = []
         if !n.isEmpty { requests.append(["type": "n", "challenges": n]) }
@@ -91,6 +104,22 @@ actor ChallengeSolver {
         return answers
     }
 
+    // MARK: Freeing it when idle
+
+    private func used() {
+        uses += 1
+        let use = uses
+        Task {
+            try? await Task.sleep(for: idleTimeout)
+            self.freeIfIdle(since: use)
+        }
+    }
+
+    private func freeIfIdle(since use: Int) {
+        guard use == uses, loading == nil else { return }
+        contexts.removeAll()
+    }
+
     // MARK: Loading the player
 
     /// The check that's running, or a new one.
@@ -106,7 +135,9 @@ actor ChallengeSolver {
     }
 
     private func refresh() async throws -> Player {
-        let id = try await latestPlayerId()
+        // Reloading after an idle unload: the version was checked recently, so skip asking.
+        let recent = checkedAt.map { Date().timeIntervalSince($0) < Self.recheckInterval } ?? false
+        let id = if recent, let player { player.id } else { try await latestPlayerId() }
         if let player, player.id == id, contexts[id] != nil {
             checkedAt = Date()
             return player

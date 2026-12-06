@@ -10,6 +10,8 @@ needs `yt-dlp` and `deno` (in `~/.local/bin` or Homebrew).
   `ChallengeSolver`, which runs yt-dlp's solver scripts (`Sources/PlayerKit/Solver`, from
   [yt-dlp/ejs](https://github.com/yt-dlp/ejs)). The player JavaScript is downloaded and
   preprocessed once per version (~2.5 s, kept on disk); after that a song takes ~0.2–0.3 s.
+  After 5 minutes without a song the loaded player (~80 MB) is freed; the next song loads it
+  back from disk (~0.2 s).
   Signed out, without Premium, or when something fails, it hands over to its `fallback`
   (a `YTDLPResolver`); after a failure the fallback keeps going for 10 minutes.
 - `YTDLPResolver`: runs `yt-dlp -J` with a cookies.txt generated from your saved headers

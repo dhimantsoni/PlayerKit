@@ -91,4 +91,26 @@ import Testing
         _ = try await ChallengeSolver(cacheFolder: folder).currentPlayer()
         print("from disk in \(Date().timeIntervalSince(start))s")
     }
+
+    /// The player is freed after the idle time and comes back (from disk) for the next song.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["PLAYERKIT_LIVE"] != nil))
+    func freesThePlayerWhenIdle() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("solver-idle-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let solver = ChallengeSolver(cacheFolder: folder, idleTimeout: .seconds(1))
+        let player = try await solver.currentPlayer()
+        #expect(await solver.isLoaded)
+        try await Task.sleep(for: .milliseconds(600))
+        _ = try await solver.solve(n: ["ZdZIqFPQK-Ty8wId"], signatures: [], player: player) // still in use
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(await solver.isLoaded)
+        try await Task.sleep(for: .seconds(1))
+        #expect(await !solver.isLoaded)
+        let start = Date()
+        #expect(try await solver.currentPlayer() == player)
+        print("reloaded after idle in \(Date().timeIntervalSince(start))s")
+        #expect(await solver.isLoaded)
+        let answers = try await solver.solve(n: ["ZdZIqFPQK-Ty8wId"], signatures: [], player: player)
+        #expect(answers.n["ZdZIqFPQK-Ty8wId"] != nil)
+    }
 }
