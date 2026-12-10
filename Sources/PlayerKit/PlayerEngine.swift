@@ -88,6 +88,21 @@ public final class PlayerEngine {
         }
     }
     public var volume: Float = 1 { didSet { if fadingOut == nil { player.volume = volume } } }
+    /// The equalizer; changes apply at once.
+    public var equalizer = Equalizer() { didSet { eqSettings.set(equalizer) } }
+    @ObservationIgnored let eqSettings = EqualizerSettings()
+    /// Playback speed (0.5…2). Applies at once and to the songs after.
+    public var playbackRate: Float = 1 {
+        didSet {
+            player.defaultRate = playbackRate
+            if state == .playing, fadingOut == nil { player.rate = playbackRate }
+        }
+    }
+    /// At speeds other than 1, keep voices at their pitch (on) or let them rise and fall (off).
+    public var keepsPitch = true {
+        didSet { for item in player.items() { item.audioTimePitchAlgorithm = pitchAlgorithm } }
+    }
+    var pitchAlgorithm: AVAudioTimePitchAlgorithm { keepsPitch ? .spectral : .varispeed }
     /// Blending between songs; takes effect at the next song change.
     @ObservationIgnored public var crossfade = Crossfade()
     /// When on, similar songs keep playing after the listener's queue runs out. When off,
@@ -370,7 +385,7 @@ public final class PlayerEngine {
             do {
                 let stream = try await streams.stream(for: entry.track.videoId, forceRefresh: retried.contains(entry.id))
                 guard !Task.isCancelled, currentEntry?.id == entry.id else { return }
-                player.insert(TrackItem(entry: entry, stream: stream), after: nil)
+                player.insert(prepared(TrackItem(entry: entry, stream: stream)), after: nil)
                 currentStream = stream
                 if duration == nil { duration = stream.duration }
                 if paused {
@@ -409,7 +424,7 @@ public final class PlayerEngine {
             guard !Task.isCancelled, player.items().count == 1,
                   (player.items().first as? TrackItem)?.entryId == currentEntry?.id,
                   nextIndex.map({ self.queue[$0].id }) == wanted.id else { return }
-            player.insert(TrackItem(entry: wanted, stream: stream), after: player.items().last)
+            player.insert(self.prepared(TrackItem(entry: wanted, stream: stream)), after: player.items().last)
         }
     }
 
@@ -551,6 +566,7 @@ public final class PlayerEngine {
         fadingOut = outgoing
 
         let incoming = AVQueuePlayer()
+        incoming.defaultRate = playbackRate
         incoming.volume = 0
         incoming.audioOutputDeviceUniqueID = outgoing.audioOutputDeviceUniqueID // same speakers / AirPlay
         incoming.actionAtItemEnd = repeatMode == .one ? .pause : .advance
@@ -588,6 +604,17 @@ public final class PlayerEngine {
         outgoing.removeAllItems()
         fadingOut = nil
         player.volume = volume
+    }
+
+    /// Sets the item's pitch handling and attaches the equalizer once its audio track loads.
+    private func prepared(_ item: TrackItem) -> TrackItem {
+        item.audioTimePitchAlgorithm = pitchAlgorithm
+        let settings = eqSettings
+        Task { @MainActor in
+            guard let track = try? await item.asset.loadTracks(withMediaType: .audio).first else { return }
+            item.audioMix = settings.audioMix(for: track)
+        }
+        return item
     }
 
     private func stopObserving(_ old: AVQueuePlayer) {
