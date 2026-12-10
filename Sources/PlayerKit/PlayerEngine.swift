@@ -171,6 +171,20 @@ public final class PlayerEngine {
         start(at: index)
     }
 
+    /// Like `play`, but loads the song at `index` paused at `position` (seconds), as when
+    /// an app brings back where the listener left off.
+    public func load(_ tracks: [Track], startAt index: Int = 0, position: TimeInterval = 0, source: String? = nil) {
+        guard tracks.indices.contains(index) else { return }
+        queue = tracks.map { QueueEntry($0) }
+        radioContinuation = nil
+        autoplaySeed = nil
+        self.source = source
+        isShuffled = false
+        unshuffledQueue = nil
+        retried = []
+        start(at: index, paused: true, position: position)
+    }
+
     public func play(_ watchQueue: WatchQueue) {
         play(watchQueue.tracks, continuation: watchQueue.continuation)
     }
@@ -336,7 +350,7 @@ public final class PlayerEngine {
 
     /// Loads `index` as the current track from scratch. Any fade in progress ends at once,
     /// unless this is the incoming song of a crossfade.
-    private func start(at index: Int, fading: Bool = false) {
+    private func start(at index: Int, fading: Bool = false, paused: Bool = false, position: TimeInterval = 0) {
         if !fading { finishFade() }
         loadTask?.cancel()
         nextTask?.cancel()
@@ -359,8 +373,16 @@ public final class PlayerEngine {
                 player.insert(TrackItem(entry: entry, stream: stream), after: nil)
                 currentStream = stream
                 if duration == nil { duration = stream.duration }
-                player.play()
-                state = .playing
+                if paused {
+                    if position > 0 {
+                        await player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+                        currentTime = position
+                    }
+                    state = .paused
+                } else {
+                    player.play()
+                    state = .playing
+                }
                 nowPlaying?.update()
                 refreshPreloadedNext()
             } catch is CancellationError {
