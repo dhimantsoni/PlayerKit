@@ -3,12 +3,12 @@ import PackageDescription
 
 let package = Package(
     name: "PlayerKit",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "PlayerKit", targets: ["PlayerKit"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/dhimantsoni/YTMusicKit.git", from: "0.10.0"),
+        .package(url: "https://github.com/dhimantsoni/YTMusicKit.git", from: "0.14.0"),
     ],
     targets: [
         // Stream resolving (native with JavaScriptCore, or yt-dlp) + AVQueuePlayer playback engine.

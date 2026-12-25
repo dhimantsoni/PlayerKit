@@ -5,6 +5,7 @@
 //  Created by Dhimant Soni on 12/3/26.
 //
 
+#if os(macOS) // iOS apps can't run other programs
 import Foundation
 import YTMusicKit
 
@@ -149,3 +150,4 @@ enum ProcessRunner {
         try await RunningProcess(executable, arguments, pathPrefix: pathPrefix).finish()
     }
 }
+#endif

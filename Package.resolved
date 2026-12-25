@@ -1,12 +1,30 @@
 {
   "pins" : [
     {
+      "identity" : "swift-asn1",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-asn1.git",
+      "state" : {
+        "revision" : "298eca20ac3bff311aea140d21ee221f1cc04460",
+        "version" : "1.8.1"
+      }
+    },
+    {
+      "identity" : "swift-crypto",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/apple/swift-crypto.git",
+      "state" : {
+        "revision" : "da9d28d69ebe3894b18376c8f2395c2f37b8448f",
+        "version" : "4.5.2"
+      }
+    },
+    {
       "identity" : "ytmusickit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/dhimantsoni/YTMusicKit.git",
       "state" : {
-        "revision" : "5566eaff77b20e9244752ee45204a61b46401d22",
-        "version" : "0.10.0"
+        "revision" : "a1deaa29d1cde187a7f30fe7e642a27437008383",
+        "version" : "0.14.0"
       }
     }
   ],

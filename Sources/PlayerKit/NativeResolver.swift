@@ -23,6 +23,8 @@ public struct NativeResolver: StreamResolver {
     public var itags: [Int]
     private let solver: ChallengeSolver
     private let health = NativeHealth()
+    /// Told why the native path failed, before the fallback is tried.
+    public var onFailure: (@Sendable (any Error) -> Void)?
 
     /// `cacheFolder` keeps the player JavaScript and its preprocessed form between launches.
     public init(ytmusic: YTMusic, fallback: any StreamResolver, itags: [Int] = [141, 140], cacheFolder: URL) {
@@ -45,8 +47,10 @@ public struct NativeResolver: StreamResolver {
             } catch is CancellationError {
                 throw CancellationError()
             } catch NativeError.unplayable {
+                onFailure?(failure(videoId, "YouTube says this song can't be played"))
                 // That song, not the native path: yt-dlp may still find a way (other clients).
             } catch {
+                onFailure?(error)
                 await health.failed()
                 await solver.recheck()
                 fallback.prepare()
@@ -62,6 +66,10 @@ public struct NativeResolver: StreamResolver {
         guard ytmusic.isAuthenticated else { return fallback.prepare() }
         Task { [solver] in _ = try? await solver.currentPlayer() }
     }
+
+    /// Loads YouTube's player into the solver and waits for it. The first time on a device it
+    /// is downloaded and preprocessed; after that it comes from `cacheFolder`.
+    public func loadPlayer() async throws { _ = try await solver.currentPlayer() }
 
     private func nativeStream(_ videoId: String) async throws -> ResolvedStream {
         let player = try await solver.currentPlayer()
