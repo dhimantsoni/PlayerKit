@@ -5,6 +5,7 @@
 //  Created by Dhimant Soni on 12/4/26.
 //
 
+#if os(macOS) // iOS apps can't run other programs
 import Foundation
 
 /// yt-dlp processes started ahead of time and left waiting for a URL on standard input
@@ -141,3 +142,4 @@ final class RunningProcess: @unchecked Sendable {
         }
     }
 }
+#endif

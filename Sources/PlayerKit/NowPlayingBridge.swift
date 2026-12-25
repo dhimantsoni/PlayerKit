@@ -5,7 +5,13 @@
 //  Created by Dhimant Soni on 12/3/26.
 //
 
+#if canImport(AppKit)
 import AppKit
+private typealias PlatformImage = NSImage
+#else
+import UIKit
+private typealias PlatformImage = UIImage
+#endif
 import Foundation
 import MediaPlayer
 import YTMusicKit
@@ -71,7 +77,7 @@ final class NowPlayingBridge {
         let url = thumb.resized(to: 544)
         artworkTask = Task { [weak self] in
             guard let (data, _) = try? await URLSession.shared.data(from: url),
-                  let image = NSImage(data: data), !Task.isCancelled else { return }
+                  let image = PlatformImage(data: data), !Task.isCancelled else { return }
             guard let self, artworkFor == track.videoId else { return }
             artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
             update()

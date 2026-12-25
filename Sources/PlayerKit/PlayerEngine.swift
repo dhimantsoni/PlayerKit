@@ -516,8 +516,9 @@ public final class PlayerEngine {
             }
             return
         }
-        itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+        itemStatusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             Task { @MainActor [weak self] in
+                if item.status == .readyToPlay { self?.startReadyItem(item) }
                 guard let self, item.status == .failed,
                       let entry = queue.first(where: { $0.id == item.entryId }) else { return }
                 fail(entry, item.error ?? StreamError.resolveFailed(videoId: item.videoId, message: "playback failed"))
@@ -533,6 +534,13 @@ public final class PlayerEngine {
         nowPlaying?.update()
         refreshPreloadedNext()
         prefetchAhead()
+    }
+
+    /// Starts a song as soon as it can play. Left alone, AVPlayer first waits to buffer enough
+    /// to rule out a stall (~0.5 s more); if one does happen, it still waits and carries on.
+    private func startReadyItem(_ item: AVPlayerItem) {
+        guard player.currentItem === item, player.timeControlStatus == .waitingToPlayAtSpecifiedRate else { return }
+        player.playImmediately(atRate: playbackRate)
     }
 
     private func trackEnded(_ item: AVPlayerItem) {
@@ -568,7 +576,9 @@ public final class PlayerEngine {
         let incoming = AVQueuePlayer()
         incoming.defaultRate = playbackRate
         incoming.volume = 0
+        #if os(macOS) // iOS has one output for the whole app
         incoming.audioOutputDeviceUniqueID = outgoing.audioOutputDeviceUniqueID // same speakers / AirPlay
+        #endif
         incoming.actionAtItemEnd = repeatMode == .one ? .pause : .advance
         player = incoming
         playerGeneration += 1
